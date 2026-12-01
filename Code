@@ -1,0 +1,508 @@
+/*
+  Control methods (both active at once):
+    1. Serial Monitor @ 115200 baud : w s x    drive forward / reverse / stop
+                                      1-8      pick a syringe
+                                      [ ]      target of the picked syringe -0.5 / +0.5 mL
+                                      c        send ALL syringes to 5 mL (wakes every servo)
+                                      t        TEST: each servo wiggles in turn and its pin is printed
+                                      z        release all servos (no signal, they go limp)
+    2. Phone / laptop over Wi-Fi    : join "GO-Train" (password gotrain123),
+                                      open http://192.168.4.1
+
+  Libraries : ESP32Servo (Library Manager). WiFi and WebServer come with the ESP32 core.
+  Board     : ESP32 Dev Module, ESP32 Arduino core 3.x
+              Use the latest ESP32Servo library (3.0 or newer).
+  Upload with the battery switched OFF.
+
+  RANGE: SERVO_MAX_DEG is 360, so angles 0 to 360 are all sent (500 to 2500 us, the widest pulse the library allows).
+         A positional servo can NEVER spin round and round. A standard MG90S only turns about 180 degrees of real
+         travel (roughly 500 to 2400 us), so on those the last bit of the range just pushes against the end stop.
+         Do not hold a servo against its end stop: it stalls, gets hot and can strip its gears.
+         If your servos are true 360-degree positional servos, this scale matches them. For standard MG90S
+         set SERVO_MAX_DEG back to 180 and SERVO_MAX_US to 2400.
+  LIMITS: ENFORCE_LIMITS is false, so there are no software limits on servo angle, syringe volume or tilt
+          (apart from the pulse window PULSE_MIN_US to PULSE_MAX_US). Set ENFORCE_LIMITS true to go back.
+
+  TUNE THESE (see "Tuning"):
+    ML_PER_DEG       : mL of plunger travel per degree of servo. Default 10 mL over the whole angle range.
+                       Measure it: command 5 mL, then 8 mL, and see how far it really moved.
+    SERVO_OUT_DIR    : flip a 1 to -1 if that servo pushes when it should pull.
+    SERVO_OFFSET_DEG : if one syringe is not at 5 mL when its servo is in the middle, add degrees here.
+*/
+
+#include <ESP32Servo.h>
+#include <WiFi.h>
+#include <WebServer.h>
+
+const char* AP_SSID = "GO-Train";
+const char* AP_PASS = "gotrain123";   // must be 8+ characters
+
+// ---------------- Pins ----------------
+// CHANGE A SERVO'S PIN HERE: edit the GPIO number on that servo's line, then re-upload.
+// The names (servo 1, servo 2 ...) are the ones shown on the phone page.
+// Each line is: GPIO number,   // servo number - which side - which corner
+// Positions are as seen sitting on the back of the train facing the front.
+const int SERVO_PINS[8] = {
+  12,   // servo 1 - LEFT  - back bogie,  rear
+  14,   // servo 2 - LEFT  - back bogie,  front
+  17,   // servo 3 - LEFT  - front bogie, rear
+  15,   // servo 4 - RIGHT - back bogie,  rear
+  19,   // servo 5 - RIGHT - back bogie,  front
+  21,   // servo 6 - LEFT  - front bogie, front
+  23,   // servo 7 - RIGHT - front bogie, front
+  25    // servo 8 - RIGHT - front bogie, rear
+};
+// Left servos are 1, 2, 3, 6.  Right servos are 4, 5, 7, 8.
+// (If you move a servo to the other side of the train, also update isLeft() and SERVO_OUT_DIR below.)
+const int RPWM = 26;
+const int LPWM = 27;
+
+// ---------------- Tuning ----------------
+// Syringes
+const float SYRINGE_ML  = 10.0;       // syringe size
+const float START_ML    = 5.0;        // the middle position: "All to 5 mL" and Tilt Centre go here
+// WHERE EACH PLUNGER REALLY IS WHEN YOU SWITCH ON. The sketch assumes this, so it never jumps when a servo
+// wakes up: it holds that position and then moves smoothly from there as far as you ask, in or out.
+// 10 = plunger fully pulled out (max volume), 0 = fully pushed in. Servo order 1-8.
+const float POWER_ON_ML[8] = {10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0};
+const float TILT_MAX_ML = 2.0;        // at 100% tilt, left syringes go to START_ML + this, right to START_ML - this
+const int   TILT_SIGN   = 1;          // set to -1 if tilting "Left" tilts the wrong way
+const float PITCH_MAX_ML = 2.0;       // at 100% pitch, front syringes go to START_ML + this, rear to START_ML - this
+const int   PITCH_SIGN  = 1;          // set to -1 if "Front" pitches the wrong way
+
+// Servos (positional)
+const float SERVO_MAX_DEG = 360.0;    // top of the angle scale. 360 = full 500-2500 us pulse range. Use 180 with SERVO_MAX_US 2400 for a standard MG90S
+const int   SERVO_MIN_US  = 500;      // pulse for 0 degrees
+const int   SERVO_MAX_US  = 2500;     // pulse for SERVO_MAX_DEG
+const float START_ANGLE   = SERVO_MAX_DEG / 2.0;   // servo angle when its syringe is at START_ML (the middle of the range)
+const float ML_PER_DEG    = SYRINGE_ML / SERVO_MAX_DEG;   // mL per degree  <-- MEASURE AND SET THIS
+const float SERVO_DEG_PER_SEC = 180.0; // how fast a servo travels (smooth, no jerk). 180 on this scale = 2 s for a full sweep
+const float JOG_ML_PER_SEC = 1.0;     // speed of the Push in / Pull out hold buttons
+// Limits. false = NO software limits on servo angle, syringe volume or tilt. The only limit left is what
+// the servo can physically be told to reach (the pulse window below). true = old limits:
+// angle 0 to SERVO_MAX_DEG, syringe 0-10 mL, tilt +-100 %.
+const bool  ENFORCE_LIMITS = false;
+const int   PULSE_MIN_US = 500;       // widest pulse window the ESP32Servo library accepts
+const int   PULSE_MAX_US = 2500;
+const float SLIDER_MIN_ML = -20.0;    // range of the phone sliders only (the sketch still stops at what the servo can reach)
+const float SLIDER_MAX_ML = 30.0;
+const int   TILT_SLIDER_MAX_PCT = 300;
+const unsigned long ATTACH_STAGGER_MS = 100;   // pause after each servo wakes up, so 8 servos never start at once
+const float TEST_WIGGLE_DEG = 30.0;   // size of the wiggle in the servo test (30 on a 360 scale = 15 degrees on a 180 scale)
+// +1: a higher angle pulls the plunger OUT (volume goes up). -1 if that servo is the other way round.
+// The 4 right-hand servos face the opposite way to the 4 left-hand ones, so they start reversed.
+// Order: servo 1-8. Left = 1, 2, 3, 6.  Right = 4, 5, 7, 8.  Flip any that move the wrong way.
+const int   SERVO_OUT_DIR[8]      = {1, 1, 1, -1, -1, 1, -1, -1};
+// Fine alignment per servo, in degrees on the SERVO_MAX_DEG scale (added to the angle)
+const float SERVO_OFFSET_DEG[8]   = {0, 0, 0, 0, 0, 0, 0, 0};
+
+// Drive motors
+const int SPEED_MAX = 255;        // 0-255 PWM cap. 255 = full battery voltage = motor's rated 960 rpm (no load)
+const unsigned long RAMP_MS = 12; // ms per speed step. 255 steps x 12 ms = about 3 s from stop to full speed
+const int SPEED_KEY = 120;        // speed used by the w / s keys
+const int MOTOR_PWM_HZ = 20000;   // 20 kHz is silent and keeps it far from the 50 Hz servo signal
+const unsigned long FAILSAFE_MS = 2000;   // stop the train if the phone page goes quiet this long
+
+// ---------------- State ----------------
+Servo servos[8];
+bool isAttached[8] = {false, false, false, false, false, false, false, false};
+bool forceSend[8]  = {false, false, false, false, false, false, false, false};   // "send a signal even if the target did not change"
+float targetMl[8];             // where each syringe should be (mL)
+float angleNow[8];             // angle each servo is currently being sent (degrees)
+int runDir[8] = {0, 0, 0, 0, 0, 0, 0, 0};              // hold-to-jog direction (+1 out, -1 in)
+unsigned long runUntil[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // jog expires if the phone stops sending
+int tiltPct = 0;               // left / right tilt, in %
+int pitchPct = 0;              // front / back pitch, in %
+int selServo = 0;              // syringe picked in the Serial Monitor
+ESP32PWM motorR, motorL;       // motor PWM uses the same library as the servos, so timers never clash
+WebServer server(80);
+
+int speedTarget = 0, speedNow = 0;
+bool webControlling = false;
+unsigned long lastContact = 0;
+
+// ---------------- Web page ----------------
+const char PAGE[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GO Train</title>
+<style>
+ body{font-family:sans-serif;text-align:center;margin:0;padding:16px;background:#14202b;color:#eee}
+ h2{margin:6px 0 14px}
+ button{font-size:20px;padding:16px 8px;margin:6px;width:30%;border:0;border-radius:10px;background:#2e7d32;color:#fff;touch-action:none;user-select:none;-webkit-user-select:none}
+ button.stop{background:#c62828}
+ button.alt{background:#37474f}
+ input[type=range]{width:90%;height:40px}
+ .box{background:#1e2f3d;border-radius:12px;padding:10px;margin:12px 0}
+ .row{margin:10px 0;text-align:left;border-top:1px solid #2c4256;padding-top:8px}
+ .row input[type=range]{width:100%;height:32px}
+ .row button{width:30%;font-size:16px;padding:12px 2px;margin:2px}
+</style></head><body>
+<h2>GO Train</h2>
+<div class="box">
+ <div>Speed: <b id="sv">0</b></div>
+ <input type="range" id="speed" min="-100" max="100" value="0">
+ <div><button onclick="setSpeed(-50)">Rev</button>
+ <button class="stop" onclick="setSpeed(0)">STOP</button>
+ <button onclick="setSpeed(50)">Fwd</button></div>
+</div>
+<div class="box">
+ <div><b>Syringes</b> (10 mL, each moved by its own servo)</div>
+ <div id="indiv"></div>
+ <div><button class="alt" style="width:45%" onclick="allStart()">All to 5 mL</button>
+ <button class="stop" style="width:45%" onclick="releaseAll()">Release servos</button></div>
+</div>
+<div class="box">
+ <div>Tilt: <b id="tv">0</b> %</div>
+ <input type="range" id="tilt" min="-__TILTMAX__" max="__TILTMAX__" value="0">
+ <div><button class="alt" onclick="setTilt(-100)">Left</button>
+ <button class="alt" onclick="setTilt(0)">Centre</button>
+ <button class="alt" onclick="setTilt(100)">Right</button></div>
+</div>
+<div class="box">
+ <div>Pitch (front / back): <b id="pv">0</b> %</div>
+ <input type="range" id="pitch" min="-__TILTMAX__" max="__TILTMAX__" value="0">
+ <div><button class="alt" onclick="setPitch(-100)">Back</button>
+ <button class="alt" onclick="setPitch(0)">Level</button>
+ <button class="alt" onclick="setPitch(100)">Front</button></div>
+</div>
+<script>
+ const NAMES=['1 Back bogie rear-left','2 Back bogie front-left','3 Front bogie rear-left','4 Back bogie rear-right','5 Back bogie front-right','6 Front bogie front-left','7 Front bogie front-right','8 Front bogie rear-right'];
+ const MINML=__MINML__, MAXML=__MAXML__, START=__START__;
+ const drag={};
+ function send(u){fetch(u).catch(()=>{});}
+ function setSpeed(v){document.getElementById('speed').value=v;document.getElementById('sv').innerText=v;send('/speed?v='+v);}
+ function setTilt(v){document.getElementById('tilt').value=v;document.getElementById('tv').innerText=v;send('/tilt?v='+v);}
+ function setPitch(v){document.getElementById('pitch').value=v;document.getElementById('pv').innerText=v;send('/pitch?v='+v);}
+ function setTarget(i,v){send('/target?s='+i+'&v='+v);}
+ function allStart(){document.getElementById('tilt').value=0;document.getElementById('tv').innerText=0;document.getElementById('pitch').value=0;document.getElementById('pv').innerText=0;send('/all');}
+ function releaseAll(){send('/release');}
+ const holds={};
+ function hold(i,d){unhold(i,true);send('/run?s='+i+'&d='+d);holds[i]=setInterval(()=>send('/run?s='+i+'&d='+d),150);}
+ function unhold(i,quiet){if(holds[i]){clearInterval(holds[i]);holds[i]=null;if(!quiet)send('/run?s='+i+'&d=0');}}
+ let h='';
+ for(let i=0;i<8;i++){
+  h+='<div class="row">'+NAMES[i]+' &nbsp; now <b id="v'+i+'">'+START.toFixed(1)+'</b> mL &rarr; target <b id="tl'+i+'">'+START.toFixed(1)+'</b>'+
+   '<input type="range" id="t'+i+'" min="'+MINML+'" max="'+MAXML+'" step="0.1" value="'+START+'"'+
+   ' oninput="document.getElementById(\'tl'+i+'\').innerText=parseFloat(this.value).toFixed(1)"'+
+   ' onpointerdown="drag['+i+']=1" onpointerup="drag['+i+']=0" onchange="setTarget('+i+',this.value)">'+
+   '<div style="text-align:center">'+
+   '<button class="alt" onpointerdown="hold('+i+',-1)" onpointerup="unhold('+i+')" onpointerleave="unhold('+i+')" onpointercancel="unhold('+i+')" oncontextmenu="return false">Push in</button>'+
+   '<button class="alt" onpointerdown="hold('+i+',1)" onpointerup="unhold('+i+')" onpointerleave="unhold('+i+')" onpointercancel="unhold('+i+')" oncontextmenu="return false">Pull out</button>'+
+   '<button class="alt" onclick="setTarget('+i+','+START+')">To 5 mL</button></div></div>';
+ }
+ document.getElementById('indiv').innerHTML=h;
+ function refresh(){
+  fetch('/state').then(r=>r.text()).then(t=>{
+   const p=t.split(',').map(Number);
+   if(!drag.tilt){document.getElementById('tilt').value=p[0];document.getElementById('tv').innerText=p[0];}
+   if(!drag.pitch){document.getElementById('pitch').value=p[1];document.getElementById('pv').innerText=p[1];}
+   for(let i=0;i<8;i++){
+    document.getElementById('v'+i).innerText=p[2+2*i].toFixed(1);
+    if(!drag[i]){document.getElementById('t'+i).value=p[3+2*i];document.getElementById('tl'+i).innerText=p[3+2*i].toFixed(1);}
+   }
+  }).catch(()=>{});
+ }
+ document.getElementById('speed').oninput=e=>setSpeed(e.target.value);
+ const tl=document.getElementById('tilt');
+ tl.oninput=e=>setTilt(e.target.value);
+ tl.onpointerdown=()=>{drag.tilt=1;}; tl.onpointerup=()=>{drag.tilt=0;};
+ const pl=document.getElementById('pitch');
+ pl.oninput=e=>setPitch(e.target.value);
+ pl.onpointerdown=()=>{drag.pitch=1;}; pl.onpointerup=()=>{drag.pitch=0;};
+ refresh();
+ setInterval(refresh,700);
+ setInterval(()=>send('/ping'),500);   // heartbeat for the failsafe
+</script></body></html>
+)rawliteral";
+
+// ---------------- Motor ----------------
+void driveMotor(int s) {
+  if (s >= 0) { motorR.write(s);  motorL.write(0); }
+  else        { motorR.write(0);  motorL.write(-s); }
+}
+
+void setSpeedTarget(int s) { speedTarget = constrain(s, -SPEED_MAX, SPEED_MAX); }
+
+// ---------------- Servos (positional: angle <-> volume) ----------------
+bool isLeft(int i) { return (i == 0 || i == 1 || i == 2 || i == 5); }   // servos 1, 2, 3, 6 are on the left
+bool isFront(int i) { return (i == 1 || i == 4 || i == 5 || i == 6); }  // servos 2, 5, 6, 7 are the front corner of their bogie
+
+// Furthest angles a servo can be sent. With limits off this is the whole pulse window;
+// with limits on it is 0 to SERVO_MAX_DEG.
+float reachMin() { return ENFORCE_LIMITS ? 0.0f : (PULSE_MIN_US - SERVO_MIN_US) * SERVO_MAX_DEG / (SERVO_MAX_US - SERVO_MIN_US); }
+float reachMax() { return ENFORCE_LIMITS ? SERVO_MAX_DEG : (PULSE_MAX_US - SERVO_MIN_US) * SERVO_MAX_DEG / (SERVO_MAX_US - SERVO_MIN_US); }
+float limitAngle(float a) { return constrain(a, reachMin(), reachMax()); }
+
+float mlToAngle(int i, float ml) {
+  float a = START_ANGLE + SERVO_OUT_DIR[i] * (ml - START_ML) / ML_PER_DEG + SERVO_OFFSET_DEG[i];
+  return limitAngle(a);
+}
+
+float angleToMl(int i, float a) {
+  return START_ML + SERVO_OUT_DIR[i] * (a - START_ANGLE - SERVO_OFFSET_DEG[i]) * ML_PER_DEG;
+}
+
+// Send an angle (0 to SERVO_MAX_DEG) to one servo. A servo is attached the first time it is used,
+// so until then it gets no signal and stays wherever it is.
+void writeAngle(int i, float angle) {
+  angle = limitAngle(angle);
+  int us = SERVO_MIN_US + (int)(angle / SERVO_MAX_DEG * (SERVO_MAX_US - SERVO_MIN_US));
+  us = constrain(us, PULSE_MIN_US, PULSE_MAX_US);
+  if (!isAttached[i]) {
+    servos[i].setPeriodHertz(50);
+    servos[i].attach(SERVO_PINS[i], PULSE_MIN_US, PULSE_MAX_US);
+    isAttached[i] = true;
+    servos[i].writeMicroseconds(us);
+    delay(ATTACH_STAGGER_MS);   // stagger so several servos don't draw current at once
+    return;
+  }
+  servos[i].writeMicroseconds(us);
+}
+
+// Set where a syringe should go. Also flags the servo to be sent a signal even if the target
+// did not change, so "To 5 mL" and "All to 5 mL" wake a servo that has not been used yet.
+void setTarget(int i, float ml) {
+  if (i < 0 || i > 7) return;
+  if (ENFORCE_LIMITS) ml = constrain(ml, 0.0f, SYRINGE_ML);
+  // never ask for more than the servo can physically reach
+  float a = START_ANGLE + SERVO_OUT_DIR[i] * (ml - START_ML) / ML_PER_DEG + SERVO_OFFSET_DEG[i];
+  targetMl[i] = angleToMl(i, limitAngle(a));
+  forceSend[i] = true;
+}
+
+// Stop the signal to every servo so they go limp and cannot jitter
+void releaseServos() {
+  for (int i = 0; i < 8; i++) {
+    runUntil[i] = 0;
+    forceSend[i] = false;
+    if (isAttached[i]) { servos[i].detach(); isAttached[i] = false; }
+    targetMl[i] = angleToMl(i, angleNow[i]);   // stay where it was when switched back on
+  }
+  tiltPct = 0;
+  pitchPct = 0;
+}
+
+// Tilt mixing: every corner = START_ML + left/right tilt + front/back pitch
+void applyMix() {
+  for (int i = 0; i < 8; i++) {
+    float side = isLeft(i)  ? 1.0f : -1.0f;
+    float end  = isFront(i) ? 1.0f : -1.0f;
+    runUntil[i] = 0;
+    setTarget(i, START_ML
+                 + TILT_SIGN  * side * (tiltPct  / 100.0f) * TILT_MAX_ML
+                 + PITCH_SIGN * end  * (pitchPct / 100.0f) * PITCH_MAX_ML);
+  }
+}
+
+void allToStart() {
+  tiltPct = 0;
+  pitchPct = 0;
+  applyMix();   // both zero, so every syringe goes to START_ML
+}
+
+// Tilt: left syringes go one way, right syringes the other, around START_ML
+void setTilt(int pct) {
+  tiltPct = ENFORCE_LIMITS ? constrain(pct, -100, 100) : pct;
+  applyMix();
+}
+
+// Pitch: front syringes go one way, rear syringes the other, around START_ML
+void setPitch(int pct) {
+  pitchPct = ENFORCE_LIMITS ? constrain(pct, -100, 100) : pct;
+  applyMix();
+}
+
+// Runs every 20 ms: jogs held syringes, then glides each servo toward its target angle
+void updateServos() {
+  static unsigned long last = 0;
+  unsigned long now = millis();
+  if (now - last < 20) return;
+  float dt = (now - last) / 1000.0f;
+  if (dt > 0.1f) dt = 0.02f;
+  last = now;
+
+  for (int i = 0; i < 8; i++) {
+    if (now < runUntil[i]) setTarget(i, targetMl[i] + runDir[i] * JOG_ML_PER_SEC * dt);
+
+    float goal = mlToAngle(i, targetMl[i]);
+    float diff = goal - angleNow[i];
+
+    if (fabsf(diff) < 0.05f) {
+      // Already at the target. If this servo has never been woken up (no signal yet) and it was
+      // just told to go somewhere, send it the signal now. Otherwise nothing to do: it keeps holding.
+      if (forceSend[i] && !isAttached[i]) writeAngle(i, goal);
+      forceSend[i] = false;
+      continue;
+    }
+    forceSend[i] = false;
+
+    float step = SERVO_DEG_PER_SEC * dt;
+    if (fabsf(diff) <= step) angleNow[i] = goal;
+    else angleNow[i] += (diff > 0) ? step : -step;
+    writeAngle(i, angleNow[i]);
+  }
+}
+
+// Serial test: each servo wakes up, wiggles TEST_WIGGLE_DEG each way and returns, one at a time.
+// If a servo does not move while its line is printed, check ITS signal wire, its GPIO and its power.
+void testServos() {
+  setSpeedTarget(0);
+  Serial.println("SERVO TEST - each servo wiggles each way. Watch the plunger.");
+  for (int i = 0; i < 8; i++) {
+    float a0 = angleNow[i];
+    Serial.printf("Servo %d on GPIO %d ...\n", i + 1, SERVO_PINS[i]);
+    writeAngle(i, a0);                   delay(400);
+    writeAngle(i, a0 + TEST_WIGGLE_DEG); delay(600);
+    writeAngle(i, a0 - TEST_WIGGLE_DEG); delay(600);
+    writeAngle(i, a0);                   delay(400);
+    runUntil[i] = 0;
+  }
+  Serial.println("Test done. The servos are now awake and holding their start position.");
+}
+
+// ---------------- Web handlers ----------------
+void touch() { lastContact = millis(); }
+
+void handleRoot() {
+  touch();
+  String page = FPSTR(PAGE);
+  page.replace("__MINML__", String(SLIDER_MIN_ML, 1));
+  page.replace("__MAXML__", String(SLIDER_MAX_ML, 1));
+  page.replace("__TILTMAX__", String(TILT_SLIDER_MAX_PCT));
+  page.replace("__START__", String(START_ML, 1));
+  server.send(200, "text/html", page);
+}
+void handlePing() { touch(); server.send(200, "text/plain", "ok"); }
+
+void handleSpeed() {
+  touch();
+  if (server.hasArg("v")) {
+    int pct = constrain(server.arg("v").toInt(), -100, 100);
+    setSpeedTarget(map(pct, -100, 100, -SPEED_MAX, SPEED_MAX));
+    webControlling = (pct != 0);
+  }
+  server.send(200, "text/plain", "ok");
+}
+
+void handleTilt() {
+  touch();
+  if (server.hasArg("v")) setTilt(server.arg("v").toInt());
+  server.send(200, "text/plain", "ok");
+}
+
+void handlePitch() {
+  touch();
+  if (server.hasArg("v")) setPitch(server.arg("v").toInt());
+  server.send(200, "text/plain", "ok");
+}
+
+void handleTarget() {
+  touch();
+  if (server.hasArg("s") && server.hasArg("v")) {
+    int i = server.arg("s").toInt();
+    if (i >= 0 && i < 8) { runUntil[i] = 0; setTarget(i, server.arg("v").toFloat()); }
+  }
+  server.send(200, "text/plain", "ok");
+}
+
+// Hold-to-jog: d = 1 pull out, -1 push in, 0 stop. Expires on its own if the phone stops sending.
+void handleRun() {
+  touch();
+  if (server.hasArg("s") && server.hasArg("d")) {
+    int i = server.arg("s").toInt();
+    int d = server.arg("d").toInt();
+    if (i >= 0 && i < 8) {
+      if (d == 0) runUntil[i] = 0;
+      else { runDir[i] = (d > 0) ? 1 : -1; runUntil[i] = millis() + 400; }
+    }
+  }
+  server.send(200, "text/plain", "ok");
+}
+
+void handleAll() { touch(); allToStart(); server.send(200, "text/plain", "ok"); }
+void handleRelease() { touch(); releaseServos(); server.send(200, "text/plain", "ok"); }
+
+// "tilt%,now1,target1,now2,target2,..." so the page shows the real state
+void handleState() {
+  touch();
+  String s = String(tiltPct) + "," + String(pitchPct);
+  for (int i = 0; i < 8; i++) s += "," + String(angleToMl(i, angleNow[i]), 1) + "," + String(targetMl[i], 1);
+  server.send(200, "text/plain", s);
+}
+
+// ---------------- Setup ----------------
+void setup() {
+  Serial.begin(115200);
+
+  // Start from where the plungers really are (POWER_ON_ML), not from the middle, so nothing jumps.
+  for (int i = 0; i < 8; i++) { targetMl[i] = POWER_ON_ML[i]; angleNow[i] = mlToAngle(i, POWER_ON_ML[i]); }
+
+  // Reserve all four hardware timers so the servo and motor PWM never share one.
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+  ESP32PWM::allocateTimer(2);
+  ESP32PWM::allocateTimer(3);
+
+  // Motor first, held at zero
+  motorR.attachPin(RPWM, MOTOR_PWM_HZ, 8);   // 8-bit: duty 0-255
+  motorL.attachPin(LPWM, MOTOR_PWM_HZ, 8);
+  driveMotor(0);
+
+  // Servos are not attached here: a servo gets no signal until its syringe is told to move.
+  // Press "All to 5 mL" (or c in the Serial Monitor) to wake every servo, or t to test them one by one.
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  server.on("/", handleRoot);
+  server.on("/ping", handlePing);
+  server.on("/speed", handleSpeed);
+  server.on("/tilt", handleTilt);
+  server.on("/pitch", handlePitch);
+  server.on("/target", handleTarget);
+  server.on("/run", handleRun);
+  server.on("/all", handleAll);
+  server.on("/release", handleRelease);
+  server.on("/state", handleState);
+  server.begin();
+
+  Serial.println("Ready. Wi-Fi: GO-Train -> http://192.168.4.1");
+  Serial.println("Serial keys: w fwd, s rev, x stop, t test servos, z release servos, 1-8 pick syringe, [ ] target -/+0.5 mL, c all to 5 mL");
+}
+
+// ---------------- Loop ----------------
+void loop() {
+  server.handleClient();
+
+  // Serial control (bench testing)
+  if (Serial.available()) {
+    char c = Serial.read();
+    if (c == 'w') setSpeedTarget(SPEED_KEY);
+    if (c == 's') setSpeedTarget(-SPEED_KEY);
+    if (c == 'x') setSpeedTarget(0);
+    if (c == 't') testServos();
+    if (c == 'z') { releaseServos(); Serial.println("Servos released (no signal)"); }
+    if (c >= '1' && c <= '8') { selServo = c - '1'; Serial.printf("Syringe %d selected (now %.1f mL)\n", selServo + 1, angleToMl(selServo, angleNow[selServo])); }
+    if (c == '[') { runUntil[selServo] = 0; setTarget(selServo, targetMl[selServo] - 0.5f); Serial.printf("Syringe %d target %.1f mL\n", selServo + 1, targetMl[selServo]); }
+    if (c == ']') { runUntil[selServo] = 0; setTarget(selServo, targetMl[selServo] + 0.5f); Serial.printf("Syringe %d target %.1f mL\n", selServo + 1, targetMl[selServo]); }
+    if (c == 'c') { allToStart(); Serial.println("All syringes to 5 mL"); }
+  }
+
+  // Failsafe: if the phone page stops talking, stop the train
+  if (webControlling && millis() - lastContact > FAILSAFE_MS) {
+    setSpeedTarget(0);
+    webControlling = false;
+  }
+
+  // Glide the syringe servos toward their targets
+  updateServos();
+
+  // Ramp the motor speed gently: RAMP_MS per step (about 3 s from 0 to full speed)
+  static unsigned long lastRamp = 0;
+  if (millis() - lastRamp >= RAMP_MS) {
+    lastRamp = millis();
+    if (speedNow < speedTarget) speedNow++;
+    if (speedNow > speedTarget) speedNow--;
+    driveMotor(speedNow);
+  }
+}
